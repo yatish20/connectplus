@@ -1,0 +1,47 @@
+# Kong in DB-less mode: this file is the whole gateway config.
+# Each new service adds one entry under `services`.
+_format_version: "3.0"
+
+services:
+  - name: auth-svc
+    # Compose's DNS round-robins across both auth replicas.
+    url: http://auth:8000
+    connect_timeout: 2000
+    read_timeout: 10000
+    write_timeout: 10000
+    retries: 2
+    routes:
+      - name: auth
+        paths: ["/auth"]
+        strip_path: false
+
+plugins:
+  # Stamp every request with X-Request-ID; services reuse it in their logs.
+  - name: correlation-id
+    config:
+      header_name: X-Request-ID
+      generator: uuid#counter
+      echo_downstream: true
+
+  # Browsers on the web app's origin may call the API.
+  - name: cors
+    config:
+      origins: ["http://localhost:3000"]
+      methods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+      headers: [Authorization, Content-Type, X-Request-ID, Idempotency-Key]
+      exposed_headers: [X-Request-ID, Retry-After, RateLimit-Limit, RateLimit-Remaining]
+      max_age: 600
+
+  # Reject oversized bodies at the edge (media goes straight to S3, not through here).
+  - name: request-size-limiting
+    config:
+      allowed_payload_size: 1
+      size_unit: megabytes
+
+  # Coarse global safety net per client IP. Fine-grained, per-route limits live in
+  # the services (cp_ratelimit), where they know who the user is.
+  - name: rate-limiting
+    config:
+      second: 50
+      policy: local
+      limit_by: ip
