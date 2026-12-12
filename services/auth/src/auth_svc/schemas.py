@@ -24,12 +24,26 @@ class LoginIn(DeviceInfo):
 
 
 class RefreshIn(BaseModel):
-    refresh_token: str = Field(min_length=20, max_length=200)
+    # Mobile apps send the token here. The web app leaves it out: its token rides in
+    # an httpOnly cookie instead (see api.py).
+    refresh_token: str | None = Field(default=None, min_length=20, max_length=200)
+
+
+class LinkTokenIn(BaseModel):
+    token: str = Field(min_length=20, max_length=1000)
+
+
+class ForgotPasswordIn(BaseModel):
+    email: EmailStr
+
+
+class ResetPasswordIn(LinkTokenIn):
+    new_password: str = Field(min_length=10, max_length=128)
 
 
 class TokenPair(BaseModel):
     access_token: str
-    refresh_token: str
+    refresh_token: str | None  # None when it was set as a cookie instead
     token_type: Literal["bearer"] = "bearer"  # noqa: S105
     expires_in: int
     device_id: uuid.UUID
@@ -41,6 +55,7 @@ class UserOut(BaseModel):
     id: uuid.UUID
     email: EmailStr
     display_name: str
+    email_verified_at: datetime | None
     created_at: datetime
 
 

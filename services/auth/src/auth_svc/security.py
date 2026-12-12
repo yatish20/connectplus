@@ -54,3 +54,51 @@ def new_refresh_token() -> tuple[str, str]:
 def hash_refresh_token(token: str) -> str:
     # A fast hash is fine here: the token is 256 random bits, not a guessable password.
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+# ---------- one-time email links (verify email, reset password) ----------
+# These are signed JWTs like access tokens, but with a different `typ`, so one can
+# never be used in place of the other (cp_common only accepts typ="access").
+VERIFY_EMAIL = "verify_email"
+RESET_PASSWORD = "reset_password"  # noqa: S105  (a token type, not a password)
+
+
+class InvalidLinkToken(Exception):
+    pass
+
+
+def password_fingerprint(password_hash: str) -> str:
+    """Changes whenever the password changes (Argon2 salts every hash), so a reset
+    link stops working once it has been used: no table of used links needed."""
+    return hashlib.sha256(password_hash.encode()).hexdigest()[:16]
+
+
+def create_link_token(
+    settings: Settings, purpose: str, user_id: uuid.UUID, ttl_s: int, **claims: str
+) -> str:
+    now = datetime.now(UTC)
+    payload = {
+        "iss": settings.jwt_issuer,
+        "sub": str(user_id),
+        "typ": purpose,
+        "iat": now,
+        "exp": now + timedelta(seconds=ttl_s),
+        **claims,
+    }
+    return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
+
+
+def decode_link_token(settings: Settings, token: str, purpose: str) -> dict:
+    try:
+        claims = jwt.decode(
+            token,
+            settings.jwt_secret,
+            algorithms=[settings.jwt_algorithm],
+            issuer=settings.jwt_issuer,
+            options={"require": ["exp", "sub", "typ"]},
+        )
+    except jwt.PyJWTError as exc:
+        raise InvalidLinkToken from exc
+    if claims["typ"] != purpose:
+        raise InvalidLinkToken
+    return claims

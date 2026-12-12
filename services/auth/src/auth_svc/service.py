@@ -2,10 +2,12 @@
 
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
-from sqlalchemy import select, update
+from redis.asyncio import Redis
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,8 +15,18 @@ from auth_svc import security
 from auth_svc.models import Device, RefreshToken, User
 from auth_svc.schemas import DeviceInfo, LoginIn, RegisterIn, TokenPair
 from auth_svc.settings import Settings
+from cp_common import mark_devices_revoked
 
 log = logging.getLogger("auth.service")
+
+
+@dataclass(frozen=True)
+class Email:
+    """An email to send once the request has finished (see mailer.py)."""
+
+    to: str
+    subject: str
+    body: str
 
 
 def _aware(dt: datetime) -> datetime:
@@ -58,7 +70,33 @@ async def _new_device(session: AsyncSession, user: User, info: DeviceInfo) -> De
     return device
 
 
-async def register(session: AsyncSession, settings: Settings, data: RegisterIn) -> TokenPair:
+async def _kill_devices(
+    session: AsyncSession, settings: Settings, redis: Redis, device_ids: list[uuid.UUID]
+) -> None:
+    """Revoke devices everywhere: their refresh tokens in Postgres (no new access
+    tokens) and their live access tokens through Redis (current ones stop now).
+    Commits, because the Redis write must only happen once the revocation is durable."""
+    if not device_ids:
+        await session.commit()
+        return
+    await session.execute(update(Device).where(Device.id.in_(device_ids)).values(revoked=True))
+    await session.execute(
+        update(RefreshToken).where(RefreshToken.device_id.in_(device_ids)).values(revoked=True)
+    )
+    await session.commit()
+    try:
+        await mark_devices_revoked(redis, device_ids, settings.access_token_ttl_s)
+    except Exception:
+        # The database revocation stands; access tokens just live out their 15 minutes.
+        log.exception("revocation_not_broadcast")
+
+
+# ---------- sign-up, login, refresh, logout ----------
+
+
+async def register(
+    session: AsyncSession, settings: Settings, data: RegisterIn
+) -> tuple[User, TokenPair]:
     email = data.email.lower()
     if await session.scalar(select(User.id).where(User.email == email)):
         raise HTTPException(status.HTTP_409_CONFLICT, "email_taken")
@@ -80,7 +118,7 @@ async def register(session: AsyncSession, settings: Settings, data: RegisterIn) 
     tokens = await _issue_tokens(session, settings, user.id, device.id)
     await session.commit()
     log.info("user_registered", extra={"extra_fields": {"user_id": str(user.id)}})
-    return tokens
+    return user, tokens
 
 
 async def login(session: AsyncSession, settings: Settings, data: LoginIn) -> TokenPair:
@@ -98,13 +136,9 @@ async def login(session: AsyncSession, settings: Settings, data: LoginIn) -> Tok
     return tokens
 
 
-async def _revoke_family(session: AsyncSession, family_id: uuid.UUID) -> None:
-    await session.execute(
-        update(RefreshToken).where(RefreshToken.family_id == family_id).values(revoked=True)
-    )
-
-
-async def refresh(session: AsyncSession, settings: Settings, raw_token: str) -> TokenPair:
+async def refresh(
+    session: AsyncSession, settings: Settings, redis: Redis, raw_token: str
+) -> TokenPair:
     row = await session.scalar(
         select(RefreshToken)
         .where(RefreshToken.token_hash == security.hash_refresh_token(raw_token))
@@ -114,10 +148,12 @@ async def refresh(session: AsyncSession, settings: Settings, raw_token: str) -> 
         raise _unauthorized("invalid_refresh_token")
 
     if row.revoked or row.used_at is not None:
-        # Reuse detected: someone holds a copy of an old token. Kill the whole chain.
-        await _revoke_family(session, row.family_id)
-        await session.execute(update(Device).where(Device.id == row.device_id).values(revoked=True))
-        await session.commit()
+        # Reuse detected: someone holds a copy of an old token. Kill the whole chain,
+        # and the device's live access token with it.
+        await session.execute(
+            update(RefreshToken).where(RefreshToken.family_id == row.family_id).values(revoked=True)
+        )
+        await _kill_devices(session, settings, redis, [row.device_id])
         log.warning(
             "refresh_token_reuse",
             extra={"extra_fields": {"user_id": str(row.user_id), "family": str(row.family_id)}},
@@ -139,7 +175,7 @@ async def refresh(session: AsyncSession, settings: Settings, raw_token: str) -> 
     return tokens
 
 
-async def logout(session: AsyncSession, raw_token: str) -> None:
+async def logout(session: AsyncSession, settings: Settings, redis: Redis, raw_token: str) -> None:
     row = await session.scalar(
         select(RefreshToken).where(
             RefreshToken.token_hash == security.hash_refresh_token(raw_token)
@@ -147,9 +183,10 @@ async def logout(session: AsyncSession, raw_token: str) -> None:
     )
     if row is None:
         return  # logging out twice is fine
-    await _revoke_family(session, row.family_id)
-    await session.execute(update(Device).where(Device.id == row.device_id).values(revoked=True))
-    await session.commit()
+    await _kill_devices(session, settings, redis, [row.device_id])
+
+
+# ---------- devices ----------
 
 
 async def list_devices(session: AsyncSession, user_id: uuid.UUID) -> list[Device]:
@@ -161,12 +198,125 @@ async def list_devices(session: AsyncSession, user_id: uuid.UUID) -> list[Device
     return list(result)
 
 
-async def revoke_device(session: AsyncSession, user_id: uuid.UUID, device_id: uuid.UUID) -> None:
+async def revoke_device(
+    session: AsyncSession,
+    settings: Settings,
+    redis: Redis,
+    user_id: uuid.UUID,
+    device_id: uuid.UUID,
+) -> None:
     device = await session.get(Device, device_id)
     if device is None or device.user_id != user_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "device_not_found")
-    device.revoked = True
-    await session.execute(
-        update(RefreshToken).where(RefreshToken.device_id == device_id).values(revoked=True)
+    await _kill_devices(session, settings, redis, [device_id])
+
+
+# ---------- email verification ----------
+
+
+def verification_email(settings: Settings, user: User) -> Email:
+    token = security.create_link_token(
+        settings,
+        security.VERIFY_EMAIL,
+        user.id,
+        settings.verify_email_ttl_s,
+        email=user.email,
+    )
+    return Email(
+        to=user.email,
+        subject="Confirm your ConnectPlus email",
+        body=(
+            f"Hi {user.display_name},\n\n"
+            f"Tap the link to confirm this is your email:\n"
+            f"{settings.web_url}/verify-email?token={token}\n\n"
+            "The link works for 24 hours. If you didn't sign up, ignore this email."
+        ),
+    )
+
+
+async def resend_verification(
+    session: AsyncSession, settings: Settings, user_id: uuid.UUID
+) -> Email | None:
+    user = await session.get(User, user_id)
+    if user is None or user.email_verified_at is not None:
+        return None
+    return verification_email(settings, user)
+
+
+async def verify_email(session: AsyncSession, settings: Settings, token: str) -> None:
+    try:
+        claims = security.decode_link_token(settings, token, security.VERIFY_EMAIL)
+    except security.InvalidLinkToken:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid_link") from None
+    user = await session.get(User, uuid.UUID(claims["sub"]))
+    # The email claim guards against a link for an address the user has since changed.
+    if user is None or user.email != claims.get("email"):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid_link")
+    if user.email_verified_at is None:  # clicking twice is fine
+        user.email_verified_at = datetime.now(UTC)
+        await session.commit()
+
+
+# ---------- password reset ----------
+
+
+async def forgot_password(session: AsyncSession, settings: Settings, email: str) -> Email | None:
+    """Returns the reset email to send, or None for an unknown address. The HTTP
+    response is the same either way, so nobody can probe which emails have accounts."""
+    user = await session.scalar(select(User).where(User.email == email.lower()))
+    if user is None:
+        return None
+    token = security.create_link_token(
+        settings,
+        security.RESET_PASSWORD,
+        user.id,
+        settings.reset_password_ttl_s,
+        pwd=security.password_fingerprint(user.password_hash),
+    )
+    return Email(
+        to=user.email,
+        subject="Reset your ConnectPlus password",
+        body=(
+            f"Hi {user.display_name},\n\n"
+            f"Someone asked to reset your password. If it was you, use this link:\n"
+            f"{settings.web_url}/reset-password?token={token}\n\n"
+            "It works once, for 30 minutes. If it wasn't you, ignore this email: "
+            "your password stays the same."
+        ),
+    )
+
+
+async def reset_password(
+    session: AsyncSession, settings: Settings, redis: Redis, token: str, new_password: str
+) -> None:
+    try:
+        claims = security.decode_link_token(settings, token, security.RESET_PASSWORD)
+    except security.InvalidLinkToken:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid_link") from None
+    user = await session.get(User, uuid.UUID(claims["sub"]))
+    if user is None or claims.get("pwd") != security.password_fingerprint(user.password_hash):
+        # Wrong user, or the password already changed since the link was sent.
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid_link")
+
+    user.password_hash = security.hash_password(new_password)
+    # Whoever had the old password may be signed in somewhere: sign out every device.
+    device_ids = list(
+        await session.scalars(
+            select(Device.id).where(Device.user_id == user.id, Device.revoked.is_(False))
+        )
+    )
+    await _kill_devices(session, settings, redis, device_ids)
+    log.info("password_reset", extra={"extra_fields": {"user_id": str(user.id)}})
+
+
+# ---------- housekeeping ----------
+
+
+async def purge_expired_refresh_tokens(session: AsyncSession) -> int:
+    """Delete refresh tokens past their expiry. Used tokens are kept until then on
+    purpose: reuse detection needs them to recognise a replayed old token."""
+    result = await session.execute(
+        delete(RefreshToken).where(RefreshToken.expires_at < datetime.now(UTC))
     )
     await session.commit()
+    return result.rowcount or 0

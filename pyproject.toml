@@ -42,6 +42,8 @@ known-first-party = ["cp_common", "cp_ratelimit", "auth_svc"]
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/**" = ["S105", "S106"]
+# Dev tooling: runs fixed local commands and calls localhost URLs on purpose.
+"scripts/**" = ["S310", "S603", "S607", "S608"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

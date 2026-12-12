@@ -24,11 +24,15 @@ plugins:
       echo_downstream: true
 
   # Browsers on the web app's origin may call the API.
+  # Dev allows a web app on any localhost port (WEB_PORT in .env). Production lists
+  # its exact origins instead, e.g. ["https://app.connectplus.example"].
+  # credentials: true lets the browser send and store the httpOnly refresh cookie.
   - name: cors
     config:
-      origins: ["http://localhost:3000"]
+      origins: ['http://localhost:\d+']
+      credentials: true
       methods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
-      headers: [Authorization, Content-Type, X-Request-ID, Idempotency-Key]
+      headers: [Authorization, Content-Type, X-Request-ID, Idempotency-Key, X-Token-Transport]
       exposed_headers: [X-Request-ID, Retry-After, RateLimit-Limit, RateLimit-Remaining]
       max_age: 600
 
