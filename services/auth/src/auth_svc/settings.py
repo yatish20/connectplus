@@ -31,6 +31,7 @@ class Settings(BaseServiceSettings):
     login_limit_per_min: int = 10
     refresh_limit_per_min: int = 30
     email_limit_per_min: int = 5  # forgot-password and resend-verification
+    lookup_limit_per_min: int = 30  # find-a-person-by-email
 
     @property
     def cookie_secure(self) -> bool:

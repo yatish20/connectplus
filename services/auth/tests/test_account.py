@@ -184,3 +184,29 @@ async def test_purge_deletes_only_expired_refresh_tokens(app, client, redis):
 
     refreshed = await client.post("/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
     assert refreshed.status_code == 200
+
+
+async def test_find_people_by_email_and_id(client):
+    _, a = await register(client, display_name="Asha")
+    ben, b = await register(client, display_name="Ben")
+
+    r = await client.get(
+        "/auth/users/lookup", params={"email": ben["email"].upper()}, headers=bearer(a)
+    )
+    assert r.status_code == 200
+    assert r.json()["display_name"] == "Ben"
+    assert "email" not in r.json()  # other people never see your email
+    ben_id = r.json()["id"]
+
+    r = await client.get(
+        "/auth/users/lookup", params={"email": "nobody@example.com"}, headers=bearer(a)
+    )
+    assert r.status_code == 404
+
+    me = (await client.get("/auth/me", headers=bearer(a))).json()["id"]
+    r = await client.get("/auth/users", params={"ids": [me, ben_id]}, headers=bearer(b))
+    assert sorted(u["display_name"] for u in r.json()) == ["Asha", "Ben"]
+
+    assert (
+        await client.get("/auth/users/lookup", params={"email": ben["email"]})
+    ).status_code == 401

@@ -38,6 +38,8 @@ DEFAULT_PORTS = {
     "KONG_ADMIN_PORT": 8001,
     "MAIL_UI_PORT": 8025,
     "WEB_PORT": 3000,
+    "SCYLLA_PORT": 9042,
+    "KAFKA_PORT": 19092,
 }
 
 
@@ -203,14 +205,15 @@ def print_urls() -> None:
     gw, mail = port("GATEWAY_PORT"), port("MAIL_UI_PORT")
     print(
         f"\n  Gateway   http://localhost:{gw}"
-        f"\n  API docs  http://localhost:{gw}/auth/docs"
+        f"\n  API docs  http://localhost:{gw}/auth/docs   http://localhost:{gw}/chat/docs"
+        f"\n  Sockets   ws://localhost:{gw}/ws"
         f"\n  Emails    http://localhost:{mail}   (Mailpit catches every email)"
         f"\n  Web app   python scripts/dev.py web  ->  http://localhost:{port('WEB_PORT')}\n"
     )
 
 
 def cmd_up(args: argparse.Namespace) -> None:
-    """Start the core stack (add --full for Phase 1 stores)."""
+    """Start the stack (add --full for RabbitMQ and MinIO too)."""
     profile = ["--profile", "full"] if args.full else []
     compose(*profile, "up", "-d", "--build", "--wait")
     print_urls()
@@ -247,8 +250,10 @@ def cmd_smoke(_: argparse.Namespace) -> None:
     run(
         [sys.executable, str(ROOT / "scripts" / "smoke.py")],
         env={
-            "GW": f"http://localhost:{port('GATEWAY_PORT')}",
-            "MAIL": f"http://localhost:{port('MAIL_UI_PORT')}",
+            # 127.0.0.1, not localhost: Docker Desktop on Windows sometimes leaves a
+            # stuck IPv6 (::1) relay on published ports, and "localhost" may pick it.
+            "GW": f"http://127.0.0.1:{port('GATEWAY_PORT')}",
+            "MAIL": f"http://127.0.0.1:{port('MAIL_UI_PORT')}",
             "WEB_ORIGIN": f"http://localhost:{port('WEB_PORT')}",
         },
     )
@@ -277,7 +282,10 @@ def cmd_test(args: argparse.Namespace) -> None:
     """Python tests (SQLite + the stack's Redis). --pg also runs them on Postgres."""
     need_stack()
     if tool("uv"):
-        env = {"TEST_REDIS_URL": f"redis://localhost:{port('REDIS_PORT')}/15"}
+        env = {
+            "TEST_REDIS_URL": f"redis://localhost:{port('REDIS_PORT')}/15",
+            "TEST_SCYLLA_HOSTS": "localhost",
+        }
         run(["uv", "run", "pytest", "-q"], env=env)
         if args.pg:
             reset_db("auth_test")
@@ -296,6 +304,7 @@ def cmd_test(args: argparse.Namespace) -> None:
 
 CONTAINER_ENV = {
     "TEST_REDIS_URL": "redis://redis:6379/15",
+    "TEST_SCYLLA_HOSTS": "scylla",  # chat store contract tests also run on real Scylla
     "PG": "postgresql+asyncpg://connectplus:connectplus@postgres:5432",
 }
 
@@ -359,7 +368,7 @@ def main() -> None:
 
     add("setup", cmd_setup)
     add("install", cmd_install)
-    add("up", cmd_up).add_argument("--full", action="store_true", help="also start Phase 1 stores")
+    add("up", cmd_up).add_argument("--full", action="store_true", help="also RabbitMQ, MinIO")
     add("infra", cmd_infra)
     add("down", cmd_down)
     add("nuke", cmd_nuke)

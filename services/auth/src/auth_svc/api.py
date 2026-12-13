@@ -6,6 +6,7 @@ from fastapi import (
     Body,
     Depends,
     HTTPException,
+    Query,
     Request,
     Response,
     status,
@@ -22,6 +23,7 @@ from auth_svc.schemas import (
     ForgotPasswordIn,
     LinkTokenIn,
     LoginIn,
+    PublicUserOut,
     RefreshIn,
     RegisterIn,
     ResetPasswordIn,
@@ -42,6 +44,7 @@ register_limit = RateLimit(
 login_limit = RateLimit("auth-login", per_minute=settings.login_limit_per_min, key=client_ip)
 refresh_limit = RateLimit("auth-refresh", per_minute=settings.refresh_limit_per_min, key=client_ip)
 email_limit = RateLimit("auth-email", per_minute=settings.email_limit_per_min, key=client_ip)
+lookup_limit = RateLimit("auth-lookup", per_minute=settings.lookup_limit_per_min, key=client_ip)
 
 # ---------------------------------------------------------------------------
 # Refresh-token transport
@@ -206,6 +209,33 @@ async def revoke_device(
 ) -> Response:
     await service.revoke_device(session, cfg, redis, who.user_id, device_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ---------- finding people ----------
+
+
+@router.get("/users/lookup", response_model=PublicUserOut, dependencies=[Depends(lookup_limit)])
+async def lookup_user(
+    email: str = Query(min_length=3, max_length=254),
+    who: AuthUser = Depends(require_user),
+    session: AsyncSession = Depends(get_session),
+) -> User:
+    """Find someone by their exact email, to start a chat. Signed-in users only, and
+    rate limited, so the endpoint can't be used to sweep for which emails exist."""
+    user = await service.find_user_by_email(session, email)
+    if user is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "user_not_found")
+    return user
+
+
+@router.get("/users", response_model=list[PublicUserOut])
+async def users_by_id(
+    ids: list[uuid.UUID] = Query(max_length=100),
+    who: AuthUser = Depends(require_user),
+    session: AsyncSession = Depends(get_session),
+) -> list[User]:
+    """Names for a list of user ids (e.g. everyone in your conversation list)."""
+    return await service.users_by_id(session, ids)
 
 
 # ---------- email verification ----------

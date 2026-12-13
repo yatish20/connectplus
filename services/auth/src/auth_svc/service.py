@@ -211,6 +211,19 @@ async def revoke_device(
     await _kill_devices(session, settings, redis, [device_id])
 
 
+# ---------- finding people ----------
+
+
+async def find_user_by_email(session: AsyncSession, email: str) -> User | None:
+    return await session.scalar(select(User).where(User.email == email.strip().lower()))
+
+
+async def users_by_id(session: AsyncSession, ids: list[uuid.UUID]) -> list[User]:
+    if not ids:
+        return []
+    return list(await session.scalars(select(User).where(User.id.in_(set(ids)))))
+
+
 # ---------- email verification ----------
 
 

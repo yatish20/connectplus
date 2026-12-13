@@ -34,6 +34,32 @@ export type Device = {
   current: boolean;
 };
 
+export type PublicUser = { id: string; display_name: string };
+
+export type Message = {
+  conversation_id: string;
+  seq: number; // 1, 2, 3 ... per conversation, no gaps
+  sender_id: string;
+  client_msg_id: string;
+  body: string;
+  created_at: string;
+};
+
+export type Receipt = { user_id: string; delivered_seq: number; read_seq: number };
+
+export type Conversation = {
+  id: string;
+  kind: "direct";
+  members: string[];
+  created_at: string;
+  last_seq: number;
+  last_message: Message | null;
+  unread: number;
+  receipts: Receipt[];
+};
+
+export type MessagePage = { messages: Message[]; has_more: boolean };
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -58,6 +84,12 @@ function saveTokens(t: TokenPair) {
 export function clearTokens() {
   accessToken = null;
   localStorage.removeItem(HINT_KEY);
+}
+
+/** A valid access token for the WebSocket's auth message (refreshing if needed). */
+export async function freshAccessToken(): Promise<string | null> {
+  if (!accessToken) await refreshSession();
+  return accessToken;
 }
 
 export function hasSession(): boolean {
@@ -179,6 +211,26 @@ export const api = {
   forgotPassword: (email: string) => call<void>("/auth/password/forgot", post({ email })),
   resetPassword: (token: string, new_password: string) =>
     call<void>("/auth/password/reset", post({ token, new_password })),
+
+  // ---- people ----
+  findByEmail: (email: string) =>
+    authed<PublicUser>(`/auth/users/lookup?email=${encodeURIComponent(email)}`),
+  usersById: (ids: string[]) =>
+    authed<PublicUser[]>(`/auth/users?${ids.map((id) => `ids=${id}`).join("&")}`),
+
+  // ---- chat ----
+  conversations: () => authed<Conversation[]>("/chat/conversations"),
+  startChat: (peer_id: string) => authed<Conversation>("/chat/conversations", post({ peer_id })),
+  messages: (cid: string, q: { before?: number; after?: number; limit?: number } = {}) => {
+    const qs = new URLSearchParams(
+      Object.entries(q).flatMap(([k, v]) => (v === undefined ? [] : [[k, String(v)]])),
+    );
+    return authed<MessagePage>(`/chat/conversations/${cid}/messages?${qs}`);
+  },
+  send: (cid: string, client_msg_id: string, body: string) =>
+    authed<Message>(`/chat/conversations/${cid}/messages`, post({ client_msg_id, body })),
+  mark: (cid: string, status: "delivered" | "read", up_to: number) =>
+    authed<Receipt>(`/chat/conversations/${cid}/receipts`, post({ status, up_to })),
 };
 
 const MESSAGES: Record<string, string> = {
@@ -187,6 +239,8 @@ const MESSAGES: Record<string, string> = {
   invalid_link: "This link has expired or was already used. Ask for a new one.",
   rate_limited: "Too many tries.",
   signed_out: "You're signed out.",
+  user_not_found: "No one has signed up with that email yet.",
+  cannot_chat_with_self: "That's you! Pick someone else.",
 };
 
 export function friendlyError(e: unknown): string {

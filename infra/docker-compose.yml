@@ -1,6 +1,7 @@
 # Local ConnectPlus stack.
-#   python scripts/dev.py up        -> core: Postgres, Redis, Mailpit, auth-svc x2, Kong gateway
-#   python scripts/dev.py up-full   -> core + ScyllaDB, Redpanda (Kafka), RabbitMQ, MinIO (Phase 1+)
+#   python scripts/dev.py up        -> Postgres, Redis, Mailpit, ScyllaDB, Redpanda (Kafka),
+#                                      auth-svc x2, chat-svc x2, chat-fanout, ws-gateway x2, Kong
+#   python scripts/dev.py up --full -> also RabbitMQ and MinIO (for later phases)
 # Everything public goes through Kong on http://localhost:8000.
 # Host ports come from the repo-root .env (POSTGRES_PORT=5433 etc.), so this stack can
 # run next to other projects; `python scripts/dev.py setup` picks free ones for you.
@@ -14,6 +15,13 @@ x-auth-env: &auth-env
   WEB_URL: http://localhost:${WEB_PORT:-3000}
   SMTP_HOST: mailpit
   SMTP_PORT: "1025"
+
+x-chat-env: &chat-env
+  ENV: dev
+  REDIS_URL: redis://redis:6379/0
+  JWT_SECRET: ${JWT_SECRET:-dev-only-change-me-dev-only-change-me}
+  SCYLLA_HOSTS: scylla
+  KAFKA_BOOTSTRAP: redpanda:9092
 
 services:
   # ---------------- data ----------------
@@ -44,6 +52,38 @@ services:
       timeout: 3s
       retries: 10
 
+  # Chat history. One node in dev (production: 3+ nodes, replication factor 3).
+  scylla:
+    image: scylladb/scylla:6.2
+    command: ["--smp", "1", "--memory", "750M", "--overprovisioned", "1", "--developer-mode", "1"]
+    ports: ["${SCYLLA_PORT:-9042}:9042"]
+    volumes: [scylladata:/var/lib/scylla]
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'SELECT now() FROM system.local' > /dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 20s
+
+  # Kafka-compatible event log (Redpanda: one binary, no ZooKeeper, light enough for a laptop).
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=512M
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:${KAFKA_PORT:-19092}
+    ports: ["${KAFKA_PORT:-19092}:19092"]
+    volumes: [redpandadata:/var/lib/redpanda/data]
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
   # Catches every email the services send. Read them at http://localhost:8025.
   mailpit:
     image: axllent/mailpit:v1.21
@@ -72,11 +112,59 @@ services:
     deploy:
       replicas: 2 # two instances prove the rate limiter is shared through Redis
 
+  chat-migrate:
+    build: &chat-build { context: .., dockerfile: services/chat/Dockerfile }
+    image: connectplus/chat-svc:dev
+    command: ["python", "-m", "chat_svc.setup"]
+    environment: *chat-env
+    depends_on:
+      scylla: { condition: service_healthy }
+      redpanda: { condition: service_healthy }
+    restart: "no"
+
+  chat:
+    build: *chat-build
+    image: connectplus/chat-svc:dev
+    environment: *chat-env
+    depends_on:
+      chat-migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    expose: ["8000"]
+    restart: unless-stopped
+    deploy:
+      replicas: 2
+
+  chat-fanout:
+    build: *chat-build
+    image: connectplus/chat-svc:dev
+    command: ["python", "-m", "chat_svc.fanout"]
+    environment: *chat-env
+    depends_on:
+      chat-migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    healthcheck: { disable: true }
+    restart: unless-stopped
+
+  ws-gateway:
+    build: { context: .., dockerfile: services/ws-gateway/Dockerfile }
+    image: connectplus/ws-gateway:dev
+    environment:
+      ENV: dev
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: ${JWT_SECRET:-dev-only-change-me-dev-only-change-me}
+    depends_on:
+      redis: { condition: service_healthy }
+    expose: ["8000"]
+    restart: unless-stopped
+    deploy:
+      replicas: 2 # two gateways prove events find the right one through Redis
+
   # ---------------- edge ----------------
   kong:
     image: kong:3.9
     environment:
       KONG_DATABASE: "off"
+      KONG_NGINX_WORKER_PROCESSES: "1" # default is one per CPU: ~750 MB for nothing locally
       KONG_DECLARATIVE_CONFIG: /kong/kong.yml
       KONG_PROXY_LISTEN: 0.0.0.0:8000
       KONG_ADMIN_LISTEN: 0.0.0.0:8001
@@ -91,32 +179,15 @@ services:
       - "127.0.0.1:${KONG_ADMIN_PORT:-8001}:8001" # admin API, local only
     depends_on:
       auth: { condition: service_healthy }
+      chat: { condition: service_healthy }
+      ws-gateway: { condition: service_healthy }
     healthcheck:
       test: ["CMD", "kong", "health"]
       interval: 10s
       timeout: 5s
       retries: 10
 
-  # ---------------- full profile (Phase 1+) ----------------
-  scylla:
-    profiles: [full]
-    image: scylladb/scylla:6.2
-    command: ["--smp", "1", "--memory", "750M", "--overprovisioned", "1", "--developer-mode", "1"]
-    ports: ["9042:9042"]
-    volumes: [scylladata:/var/lib/scylla]
-
-  redpanda:
-    profiles: [full]
-    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
-    command:
-      - redpanda
-      - start
-      - --mode=dev-container
-      - --smp=1
-      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
-      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
-    ports: ["19092:19092"]
-
+  # ---------------- full profile (later phases) ----------------
   rabbitmq:
     profiles: [full]
     image: rabbitmq:3.13-management
@@ -136,4 +207,5 @@ volumes:
   pgdata:
   redisdata:
   scylladata:
+  redpandadata:
   miniodata:

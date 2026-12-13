@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { Brand, Card, ErrorNote, Field, GoodNote, PrimaryButton, Shell } from "@/components/ui";
 import { api, friendlyError, hasSession, refreshSession, type Device, type User } from "@/lib/api";
@@ -240,8 +241,13 @@ function Profile({ user, onSignedOut }: { user: User; onSignedOut: () => void })
         >
           Log out
         </button>
+        <Link
+          href="/chat"
+          className="mt-8 block w-full rounded-full bg-violet py-3.5 text-center font-bold text-white transition hover:brightness-110"
+        >
+          Open chats
+        </Link>
       </Card>
-      <p className="mt-4 text-center text-sm text-muted">Chats arrive in Phase 1.</p>
     </section>
   );
 }

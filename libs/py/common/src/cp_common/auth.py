@@ -28,6 +28,7 @@ _bearer = HTTPBearer(auto_error=False)
 class AuthUser:
     user_id: uuid.UUID
     device_id: uuid.UUID
+    expires_at: int | None = None  # unix seconds; long-lived sockets close at this time
 
 
 def revoked_device_key(device_id: uuid.UUID) -> str:
@@ -63,11 +64,14 @@ def decode_access_token(token: str, settings: BaseServiceSettings) -> AuthUser:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid_token") from exc
     if claims.get("typ") != "access":
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid_token")
-    return AuthUser(user_id=uuid.UUID(claims["sub"]), device_id=uuid.UUID(claims["did"]))
+    return AuthUser(
+        user_id=uuid.UUID(claims["sub"]),
+        device_id=uuid.UUID(claims["did"]),
+        expires_at=int(claims["exp"]),
+    )
 
 
-async def _is_revoked(request: Request, device_id: uuid.UUID) -> bool:
-    redis: Redis | None = getattr(request.app.state, "redis", None)
+async def is_device_revoked(redis: Redis | None, device_id: uuid.UUID) -> bool:
     if redis is None:
         return False
     try:
@@ -90,7 +94,7 @@ def current_user(settings: BaseServiceSettings) -> Callable[..., Awaitable[AuthU
                 headers={"WWW-Authenticate": "Bearer"},
             )
         user = decode_access_token(creds.credentials, settings)
-        if await _is_revoked(request, user.device_id):
+        if await is_device_revoked(getattr(request.app.state, "redis", None), user.device_id):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "device_revoked")
         return user
 

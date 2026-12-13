@@ -68,3 +68,12 @@ class DeviceOut(BaseModel):
     created_at: datetime
     last_seen_at: datetime
     current: bool = False
+
+
+class PublicUserOut(BaseModel):
+    """What other people may see about you: no email, no dates."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    display_name: str
