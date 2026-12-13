@@ -21,13 +21,19 @@ dev = [
     "mypy>=1.13",
     "cp-common",
     "cp-ratelimit",
+    "cp-realtime",
     "auth-svc",
+    "chat-svc",
+    "ws-gateway",
 ]
 
 [tool.uv.sources]
 cp-common = { workspace = true }
 cp-ratelimit = { workspace = true }
+cp-realtime = { workspace = true }
 auth-svc = { workspace = true }
+chat-svc = { workspace = true }
+ws-gateway = { workspace = true }
 
 [tool.ruff]
 line-length = 100
@@ -38,12 +44,19 @@ select = ["E", "F", "I", "B", "UP", "ASYNC", "S"]
 ignore = ["S101", "B008"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["cp_common", "cp_ratelimit", "auth_svc"]
+known-first-party = ["cp_common", "cp_ratelimit", "cp_realtime", "auth_svc", "chat_svc", "ws_gateway"]
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/**" = ["S105", "S106"]
+# Dev tooling: runs fixed local commands and calls localhost URLs on purpose.
+"scripts/**" = ["S310", "S603", "S607", "S608"]
+# Fixed CQL built from constants (TTLs, keyspace name), never from user input.
+"services/chat/src/chat_svc/scylla.py" = ["S608"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["libs/py", "services"]
+# New test folders have no __init__.py, so test file names must be unique across the repo
+# (auth's `tests` package is the exception). No .pytest_cache: CI mounts the repo read-only.
+addopts = "-p no:cacheprovider"

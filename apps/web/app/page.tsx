@@ -1,9 +1,11 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
+import { Brand, Card, ErrorNote, Field, GoodNote, PrimaryButton, Shell } from "@/components/ui";
 import { api, friendlyError, hasSession, refreshSession, type Device, type User } from "@/lib/api";
 
-type Mode = "signup" | "login";
+type Mode = "signup" | "login" | "forgot";
 
 export default function Home() {
   const [user, setUser] = useState<User | null>(null);
@@ -17,7 +19,7 @@ export default function Home() {
     }
   }, []);
 
-  // Restore the session from a stored refresh token on first load.
+  // Restore the session from the refresh cookie on first load.
   useEffect(() => {
     (async () => {
       if (hasSession() && (await refreshSession())) await loadMe();
@@ -26,8 +28,7 @@ export default function Home() {
   }, [loadMe]);
 
   return (
-    <main className="grid min-h-dvh place-items-center px-5 py-10">
-      <div className="aurora" aria-hidden />
+    <Shell>
       {booting ? (
         <div className="size-10 animate-spin rounded-full border-2 border-line border-t-violet" />
       ) : user ? (
@@ -35,19 +36,7 @@ export default function Home() {
       ) : (
         <AuthCard onAuthed={loadMe} />
       )}
-    </main>
-  );
-}
-
-function Brand() {
-  return (
-    <div className="mb-8 text-center">
-      <div className="mx-auto mb-4 grid size-14 place-items-center rounded-[18px] bg-gradient-to-br from-violet via-coral to-lime text-2xl font-black text-ink shadow-[0_8px_40px_-8px_rgb(139_92_246/0.7)]">
-        C+
-      </div>
-      <h1 className="font-display text-4xl font-extrabold tracking-tight">ConnectPlus</h1>
-      <p className="mt-2 text-muted">your people. your space.</p>
-    </div>
+    </Shell>
   );
 }
 
@@ -57,13 +46,26 @@ function AuthCard({ onAuthed }: { onAuthed: () => Promise<void> }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  function switchTo(m: Mode) {
+    setMode(m);
+    setError(null);
+    setNotice(null);
+  }
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
     setError(null);
+    setNotice(null);
     try {
+      if (mode === "forgot") {
+        await api.forgotPassword(email);
+        setNotice("If that email has an account, a reset link is on its way.");
+        return;
+      }
       if (mode === "signup") await api.register(email, password, name);
       else await api.login(email, password);
       await onAuthed();
@@ -77,77 +79,92 @@ function AuthCard({ onAuthed }: { onAuthed: () => Promise<void> }) {
   return (
     <section className="pop-in w-full max-w-sm">
       <Brand />
-      <div className="rounded-[28px] border border-line bg-surface/80 p-6 backdrop-blur-xl">
-        <div role="tablist" className="mb-6 grid grid-cols-2 rounded-full bg-raised p-1 text-sm font-semibold">
-          {(["signup", "login"] as const).map((m) => (
-            <button
-              key={m}
-              role="tab"
-              aria-selected={mode === m}
-              onClick={() => {
-                setMode(m);
-                setError(null);
-              }}
-              className={`rounded-full py-2 transition ${
-                mode === m ? "bg-text text-ink" : "text-muted hover:text-text"
-              }`}
-            >
-              {m === "signup" ? "Sign up" : "Log in"}
-            </button>
-          ))}
-        </div>
+      <Card>
+        {mode === "forgot" ? (
+          <h2 className="mb-6 text-center font-display text-xl font-bold">Reset your password</h2>
+        ) : (
+          <div role="tablist" className="mb-6 grid grid-cols-2 rounded-full bg-raised p-1 text-sm font-semibold">
+            {(["signup", "login"] as const).map((m) => (
+              <button
+                key={m}
+                role="tab"
+                aria-selected={mode === m}
+                onClick={() => switchTo(m)}
+                className={`rounded-full py-2 transition ${
+                  mode === m ? "bg-text text-ink" : "text-muted hover:text-text"
+                }`}
+              >
+                {m === "signup" ? "Sign up" : "Log in"}
+              </button>
+            ))}
+          </div>
+        )}
 
         <form onSubmit={submit} className="space-y-3">
           {mode === "signup" && (
             <Field label="What should friends call you?" value={name} onChange={setName} autoComplete="nickname" required maxLength={64} />
           )}
           <Field label="Email" type="email" value={email} onChange={setEmail} autoComplete="email" required />
-          <Field
-            label="Password"
-            type="password"
-            value={password}
-            onChange={setPassword}
-            autoComplete={mode === "signup" ? "new-password" : "current-password"}
-            minLength={mode === "signup" ? 10 : 1}
-            required
-          />
+          {mode !== "forgot" && (
+            <Field
+              label="Password"
+              type="password"
+              value={password}
+              onChange={setPassword}
+              autoComplete={mode === "signup" ? "new-password" : "current-password"}
+              minLength={mode === "signup" ? 10 : 1}
+              required
+            />
+          )}
           {mode === "signup" && <p className="px-1 text-xs text-muted">At least 10 characters.</p>}
 
-          {error && (
-            <p role="alert" className="rounded-2xl bg-coral/15 px-4 py-3 text-sm text-coral">
-              {error}
-            </p>
-          )}
+          {error && <ErrorNote>{error}</ErrorNote>}
+          {notice && <GoodNote>{notice}</GoodNote>}
 
-          <button
-            disabled={busy}
-            className="mt-2 w-full rounded-full bg-violet py-3.5 font-bold text-white transition hover:brightness-110 active:scale-[0.98] disabled:opacity-60"
-          >
-            {busy ? "One sec…" : mode === "signup" ? "Create account" : "Let's go"}
-          </button>
+          <PrimaryButton busy={busy}>
+            {mode === "signup" ? "Create account" : mode === "login" ? "Let's go" : "Email me a link"}
+          </PrimaryButton>
         </form>
-      </div>
+
+        {mode === "login" && (
+          <button onClick={() => switchTo("forgot")} className="mt-4 w-full text-center text-sm text-muted hover:text-text">
+            Forgot password?
+          </button>
+        )}
+        {mode === "forgot" && (
+          <button onClick={() => switchTo("login")} className="mt-4 w-full text-center text-sm text-muted hover:text-text">
+            Back to log in
+          </button>
+        )}
+      </Card>
     </section>
   );
 }
 
-function Field({
-  label,
-  onChange,
-  ...input
-}: { label: string; onChange: (v: string) => void } & Omit<
-  React.InputHTMLAttributes<HTMLInputElement>,
-  "onChange"
->) {
+function VerifyBanner() {
+  const [state, setState] = useState<"idle" | "sending" | "sent" | "error">("idle");
   return (
-    <label className="block">
-      <span className="mb-1.5 block px-1 text-xs font-medium text-muted">{label}</span>
-      <input
-        {...input}
-        onChange={(e) => onChange(e.target.value)}
-        className="w-full rounded-2xl border border-line bg-raised px-4 py-3 text-text outline-none transition placeholder:text-muted focus:border-violet focus:ring-4 focus:ring-violet/20"
-      />
-    </label>
+    <div className="mt-6 rounded-2xl border border-violet/40 bg-violet/10 px-4 py-3 text-sm">
+      <p className="font-medium">Confirm your email</p>
+      <p className="mt-0.5 text-muted">
+        We sent you a link. Locally, every email lands in Mailpit (port 8025 by default).
+      </p>
+      <button
+        disabled={state === "sending" || state === "sent"}
+        onClick={async () => {
+          setState("sending");
+          try {
+            await api.resendVerification();
+            setState("sent");
+          } catch {
+            setState("error");
+          }
+        }}
+        className="mt-2 font-semibold text-violet hover:underline disabled:opacity-60"
+      >
+        {state === "sent" ? "Sent. Check your inbox" : state === "error" ? "Couldn't send. Try again" : "Resend the link"}
+      </button>
+    </div>
   );
 }
 
@@ -168,7 +185,7 @@ function Profile({ user, onSignedOut }: { user: User; onSignedOut: () => void })
 
   return (
     <section className="pop-in w-full max-w-md">
-      <div className="rounded-[28px] border border-line bg-surface/80 p-6 backdrop-blur-xl">
+      <Card>
         <div className="flex items-center gap-4">
           <div className="grid size-16 place-items-center rounded-full bg-gradient-to-br from-violet to-coral font-display text-2xl font-black">
             {user.display_name.slice(0, 1).toUpperCase()}
@@ -176,9 +193,16 @@ function Profile({ user, onSignedOut }: { user: User; onSignedOut: () => void })
           <div className="min-w-0">
             <p className="text-sm text-muted">hey,</p>
             <h2 className="truncate font-display text-3xl font-extrabold tracking-tight">{user.display_name}</h2>
-            <p className="truncate text-sm text-muted">{user.email}</p>
+            <p className="truncate text-sm text-muted">
+              {user.email}
+              {user.email_verified_at && (
+                <span className="ml-2 rounded-full bg-lime/20 px-2 py-0.5 text-[11px] font-bold text-lime">verified</span>
+              )}
+            </p>
           </div>
         </div>
+
+        {!user.email_verified_at && <VerifyBanner />}
 
         <h3 className="mt-8 mb-3 text-xs font-semibold tracking-widest text-muted uppercase">Signed-in devices</h3>
         <ul className="space-y-2">
@@ -217,8 +241,13 @@ function Profile({ user, onSignedOut }: { user: User; onSignedOut: () => void })
         >
           Log out
         </button>
-      </div>
-      <p className="mt-4 text-center text-sm text-muted">Chats arrive in Phase 1.</p>
+        <Link
+          href="/chat"
+          className="mt-8 block w-full rounded-full bg-violet py-3.5 text-center font-bold text-white transition hover:brightness-110"
+        >
+          Open chats
+        </Link>
+      </Card>
     </section>
   );
 }

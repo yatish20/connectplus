@@ -15,6 +15,29 @@ services:
         paths: ["/auth"]
         strip_path: false
 
+  - name: chat-svc
+    url: http://chat:8000
+    connect_timeout: 2000
+    read_timeout: 10000
+    write_timeout: 10000
+    retries: 2
+    routes:
+      - name: chat
+        paths: ["/chat"]
+        strip_path: false
+
+  # WebSockets: Kong passes the upgrade through. The timeouts are the longest a socket
+  # may sit silent; clients ping every 25s, so 120s only cuts off dead connections.
+  - name: ws-gateway
+    url: http://ws-gateway:8000
+    connect_timeout: 2000
+    read_timeout: 120000
+    write_timeout: 120000
+    routes:
+      - name: ws
+        paths: ["/ws"]
+        strip_path: false
+
 plugins:
   # Stamp every request with X-Request-ID; services reuse it in their logs.
   - name: correlation-id
@@ -24,11 +47,15 @@ plugins:
       echo_downstream: true
 
   # Browsers on the web app's origin may call the API.
+  # Dev allows a web app on any localhost port (WEB_PORT in .env). Production lists
+  # its exact origins instead, e.g. ["https://app.connectplus.example"].
+  # credentials: true lets the browser send and store the httpOnly refresh cookie.
   - name: cors
     config:
-      origins: ["http://localhost:3000"]
+      origins: ['http://localhost:\d+']
+      credentials: true
       methods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
-      headers: [Authorization, Content-Type, X-Request-ID, Idempotency-Key]
+      headers: [Authorization, Content-Type, X-Request-ID, Idempotency-Key, X-Token-Transport]
       exposed_headers: [X-Request-ID, Retry-After, RateLimit-Limit, RateLimit-Remaining]
       max_age: 600
 

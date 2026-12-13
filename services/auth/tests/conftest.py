@@ -33,8 +33,30 @@ async def redis():
     await client.aclose()
 
 
+class FakeMailer:
+    """Collects emails instead of sending them, so tests can read the links."""
+
+    def __init__(self) -> None:
+        self.outbox: list[dict] = []
+
+    async def send(self, to: str, subject: str, body: str) -> None:
+        self.outbox.append({"to": to, "subject": subject, "body": body})
+
+    def link(self, to: str, path: str) -> str:
+        """The token from the last email to `to` linking to `path`."""
+        for mail in reversed(self.outbox):
+            if mail["to"] == to and f"{path}?token=" in mail["body"]:
+                return mail["body"].split(f"{path}?token=")[1].split()[0]
+        raise AssertionError(f"no {path} email to {to}")
+
+
 @pytest.fixture
-async def client(redis):
+def mailer() -> FakeMailer:
+    return FakeMailer()
+
+
+@pytest.fixture
+async def app(redis, mailer):
     url = os.environ["DATABASE_URL"]
     if url.startswith("sqlite"):
         # One shared in-memory database for the whole test.
@@ -48,16 +70,19 @@ async def client(redis):
         await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
 
-    app = create_app(redis=redis)
+    app = create_app(redis=redis, mailer=mailer)
     app.state.engine = engine
     app.state.sessionmaker = make_sessionmaker(engine)
     app.state.redis = redis
+    yield app
+    await engine.dispose()
 
+
+@pytest.fixture
+async def client(app):
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as c:
         yield c
-
-    await engine.dispose()
 
 
 def new_user_payload(**overrides) -> dict:

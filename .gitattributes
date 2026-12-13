@@ -1,0 +1,5 @@
+# Keep LF line endings in the repo and in checkouts, even on Windows. Scripts,
+# Dockerfiles and YAML run inside Linux containers, where CRLF breaks them.
+* text=auto eol=lf
+*.png binary
+*.ico binary
